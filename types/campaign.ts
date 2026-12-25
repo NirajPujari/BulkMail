@@ -9,6 +9,9 @@ export interface Campaign {
   sentCount: number;
   totalCount: number;
   logs?: string;
+  scheduledAt?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
   createdAt: string;
 }
 
@@ -54,6 +57,10 @@ export interface CampaignComposerProps {
   handleSaveCampaign: () => Promise<void>;
   handleLaunchCampaign: () => Promise<void>;
   isSaving: boolean;
+  pdfFiles: File[];
+  setPdfFiles: Dispatch<SetStateAction<File[]>>;
+  scheduledAt: string;
+  setScheduledAt: Dispatch<SetStateAction<string>>;
 }
 
 export interface CampaignHistoryProps {
@@ -62,6 +69,10 @@ export interface CampaignHistoryProps {
   selectedCampaignId: string | null;
   handleSelectCampaign: (campaign: Campaign) => void;
   handleDeleteCampaign: (id: string) => Promise<void>;
+  handleControlCampaign: (
+    campaignId: string,
+    action: "pause" | "resume" | "cancel"
+  ) => Promise<void>;
 }
 
 export interface CampaignSimulatorProps {
@@ -73,6 +84,12 @@ export interface CampaignSimulatorProps {
     failed: number;
     total: number;
   };
+  activeCampaignId: string | null;
+  activeCampaignStatus: string;
+  handleControlCampaign: (
+    campaignId: string,
+    action: "pause" | "resume" | "cancel"
+  ) => Promise<void>;
 }
 
 export interface PersonalizationValidationResult {

@@ -5,9 +5,74 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { History, Loader2, Mail, Trash2, Check } from "lucide-react";
+import {
+  History,
+  Loader2,
+  Mail,
+  Trash2,
+  Check,
+  Pause,
+  Play,
+  Ban,
+  CalendarClock,
+  AlertCircle,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CampaignHistoryProps } from "@/types/campaign";
+
+function renderStatusBadge(status: string) {
+  switch (status) {
+    case "draft":
+      return (
+        <span className="flex items-center gap-1 text-[10px] font-bold bg-zinc-800 text-zinc-400 px-2 py-0.5 rounded-full border border-zinc-700">
+          Draft
+        </span>
+      );
+    case "scheduled":
+      return (
+        <span className="flex items-center gap-1 text-[10px] font-bold bg-blue-500/10 text-blue-400 px-2 py-0.5 rounded-full border border-blue-500/20">
+          <CalendarClock className="h-2.5 w-2.5" />
+          Scheduled
+        </span>
+      );
+    case "sending":
+      return (
+        <span className="flex items-center gap-1 text-[10px] font-bold bg-violet-500/15 text-violet-300 px-2 py-0.5 rounded-full border border-violet-500/30">
+          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+          Sending
+        </span>
+      );
+    case "paused":
+      return (
+        <span className="flex items-center gap-1 text-[10px] font-bold bg-amber-500/10 text-amber-400 px-2 py-0.5 rounded-full border border-amber-500/20">
+          <Pause className="h-2.5 w-2.5" />
+          Paused
+        </span>
+      );
+    case "cancelled":
+      return (
+        <span className="flex items-center gap-1 text-[10px] font-bold bg-zinc-800 text-zinc-400 px-2 py-0.5 rounded-full border border-zinc-700">
+          <Ban className="h-2.5 w-2.5" />
+          Cancelled
+        </span>
+      );
+    case "failed":
+      return (
+        <span className="flex items-center gap-1 text-[10px] font-bold bg-rose-500/10 text-rose-400 px-2 py-0.5 rounded-full border border-rose-500/20">
+          <AlertCircle className="h-2.5 w-2.5" />
+          Failed
+        </span>
+      );
+    case "completed":
+    default:
+      return (
+        <span className="flex items-center gap-1 text-[10px] font-bold bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-500/20">
+          <Check className="h-2.5 w-2.5" />
+          Success
+        </span>
+      );
+  }
+}
 
 export function CampaignHistory({
   campaigns,
@@ -15,6 +80,7 @@ export function CampaignHistory({
   selectedCampaignId,
   handleSelectCampaign,
   handleDeleteCampaign,
+  handleControlCampaign,
 }: CampaignHistoryProps) {
   return (
     <Card className="h-full bg-zinc-900/30 backdrop-blur-md border-zinc-800/80 shadow-2xl hover:border-zinc-800 transition-all duration-300 flex flex-col">
@@ -68,28 +134,60 @@ export function CampaignHistory({
                   >
                     {campaign.subject}
                   </h4>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {campaign.status === "draft" ? (
-                      <span className="flex items-center gap-1 text-[10px] font-bold bg-zinc-800 text-zinc-400 px-2 py-0.5 rounded-full border border-zinc-700">
-                        Draft
-                      </span>
-                    ) : (
-                      <span className="flex items-center gap-1 text-[10px] font-bold bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                        <Check className="h-2.5 w-2.5" />
-                        Success
-                      </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {renderStatusBadge(campaign.status)}
+                    {(campaign.status === "sending" || campaign.status === "scheduled") && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleControlCampaign(campaign.id, "pause");
+                        }}
+                        className="text-amber-400 hover:text-amber-300 p-1 rounded-md hover:bg-zinc-800 transition-all cursor-pointer"
+                        title="Pause Campaign"
+                      >
+                        <Pause className="h-3.5 w-3.5" />
+                      </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteCampaign(campaign.id);
-                      }}
-                      className="opacity-0 group-hover:opacity-100 hover:text-rose-500 text-zinc-500 p-1 rounded-md hover:bg-zinc-800 transition-all duration-200 cursor-pointer"
-                      title="Delete Campaign"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {campaign.status === "paused" && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleControlCampaign(campaign.id, "resume");
+                        }}
+                        className="text-emerald-400 hover:text-emerald-300 p-1 rounded-md hover:bg-zinc-800 transition-all cursor-pointer"
+                        title="Resume Campaign"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {["sending", "scheduled", "paused"].includes(campaign.status) && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleControlCampaign(campaign.id, "cancel");
+                        }}
+                        className="text-rose-400 hover:text-rose-300 p-1 rounded-md hover:bg-zinc-800 transition-all cursor-pointer"
+                        title="Cancel Campaign"
+                      >
+                        <Ban className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {campaign.status !== "sending" && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteCampaign(campaign.id);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 hover:text-rose-500 text-zinc-500 p-1 rounded-md hover:bg-zinc-800 transition-all duration-200 cursor-pointer"
+                        title="Delete Campaign"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
                 <p className="text-sm text-zinc-400 line-clamp-2 leading-relaxed">
@@ -102,7 +200,9 @@ export function CampaignHistory({
                       : `${campaign.sentCount} of ${campaign.totalCount} sent`}
                   </span>
                   <span>
-                    {new Date(campaign.createdAt).toLocaleDateString()}
+                    {campaign.status === "scheduled" && campaign.scheduledAt
+                      ? `Scheduled: ${new Date(campaign.scheduledAt).toLocaleString()}`
+                      : new Date(campaign.createdAt).toLocaleDateString()}
                   </span>
                 </div>
               </div>

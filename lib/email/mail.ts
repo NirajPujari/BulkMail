@@ -1,3 +1,9 @@
+export interface EmailAttachment {
+  filename: string;
+  contentType: string;
+  content: Buffer;
+}
+
 export interface SendProviderEmailParams extends SendGmailEmailParams {
   provider?: "google" | string;
 }
@@ -7,6 +13,7 @@ export interface SendGmailEmailParams {
   to: string;
   subject: string;
   body: string;
+  attachments?: EmailAttachment[];
 }
 
 export interface QuotaInfo {

@@ -1,12 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { verifyToken } from "@/lib/jwt";
-import { sendProviderEmail } from "@/lib/email/dispatcher";
-import { checkQuotaAvailable, incrementUserQuota, getUserQuotaInfo } from "@/lib/email/quota";
-import { renderTemplate } from "@/lib/email/template";
+import { checkQuotaAvailable } from "@/lib/email/quota";
+import { ensureQueueWorkerRunning } from "@/lib/email/queue";
+import { saveTempAttachments, cleanupTempAttachments } from "@/lib/email/tempFiles";
+import { EmailAttachment } from "@/lib/email/mail";
 import { RecipientVariableItem } from "@/types/campaign";
 
-// Helper to get userId from Authorization header
+const MAX_PDF_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per PDF
+const MAX_TOTAL_PDF_BYTES = 20 * 1024 * 1024; // 20 MB total (stays under Gmail 25 MB MIME limit)
+
 function getUserIdFromRequest(req: NextRequest): string | null {
   const auth = req.headers.get("authorization");
   if (!auth || !auth.startsWith("Bearer ")) {
@@ -24,7 +27,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    // Check user's Google connection state in DB
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -40,7 +42,77 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { id, subject, body, recipients, recipientData } = await req.json();
+    const contentType = req.headers.get("content-type") || "";
+    let id: string | null = null;
+    let subject = "";
+    let body = "";
+    let recipientsRaw = "";
+    let recipientData: RecipientVariableItem[] | null = null;
+    let scheduledAtRaw: string | null = null;
+    const pdfAttachments: EmailAttachment[] = [];
+
+    if (contentType.includes("multipart/form-data")) {
+      const formData = await req.formData();
+      id = (formData.get("id") as string) || null;
+      subject = ((formData.get("subject") as string) || "").trim();
+      body = (formData.get("body") as string) || "";
+      recipientsRaw = (formData.get("recipients") as string) || "";
+      scheduledAtRaw = (formData.get("scheduledAt") as string) || null;
+
+      const recipientDataStr = formData.get("recipientData") as string | null;
+      if (recipientDataStr) {
+        try {
+          recipientData = JSON.parse(recipientDataStr);
+        } catch {
+          recipientData = null;
+        }
+      }
+
+      const uploadedFiles = formData.getAll("pdfs");
+      let totalBytes = 0;
+
+      for (const entry of uploadedFiles) {
+        if (entry instanceof File && entry.size > 0) {
+          const isPdf =
+            entry.type === "application/pdf" ||
+            entry.name.toLowerCase().endsWith(".pdf");
+          if (!isPdf) {
+            return NextResponse.json(
+              { message: `Invalid file "${entry.name}". Only PDF files are allowed.` },
+              { status: 400 }
+            );
+          }
+          if (entry.size > MAX_PDF_FILE_BYTES) {
+            return NextResponse.json(
+              { message: `PDF "${entry.name}" exceeds the 10 MB per-file limit.` },
+              { status: 400 }
+            );
+          }
+          totalBytes += entry.size;
+          if (totalBytes > MAX_TOTAL_PDF_BYTES) {
+            return NextResponse.json(
+              { message: "Total temporary PDF attachments exceed the 20 MB limit." },
+              { status: 400 }
+            );
+          }
+
+          const arrayBuf = await entry.arrayBuffer();
+          pdfAttachments.push({
+            filename: entry.name,
+            contentType: "application/pdf",
+            content: Buffer.from(arrayBuf),
+          });
+        }
+      }
+    } else {
+      const json = await req.json();
+      id = json.id || null;
+      subject = (json.subject || "").trim();
+      body = json.body || "";
+      recipientsRaw = json.recipients || "";
+      recipientData = Array.isArray(json.recipientData) ? json.recipientData : null;
+      scheduledAtRaw = json.scheduledAt || null;
+    }
 
     if (!subject || !body) {
       return NextResponse.json(
@@ -49,17 +121,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Determine structured recipient list
     let targetRecipients: RecipientVariableItem[] = [];
-
     if (Array.isArray(recipientData) && recipientData.length > 0) {
       targetRecipients = recipientData.filter((r) => r.email && r.email.includes("@"));
-    } else if (recipients) {
-      const parsedEmails = recipients
+    } else if (recipientsRaw) {
+      const parsedEmails = recipientsRaw
         .split(/[\n,;]+/)
         .map((email: string) => email.trim())
         .filter((email: string) => email.length > 0 && email.includes("@"));
-
       targetRecipients = parsedEmails.map((email: string) => ({ email, variables: {} }));
     }
 
@@ -70,52 +139,78 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Pre-flight Daily Quota Check
-    const quotaCheck = await checkQuotaAvailable(userId, targetRecipients.length);
-    if (!quotaCheck.allowed) {
-      return NextResponse.json(
-        { message: quotaCheck.message },
-        { status: 400 }
-      );
+    // Parse optional scheduledAt
+    let scheduledDate: Date | null = null;
+    let isScheduled = false;
+    if (scheduledAtRaw) {
+      const parsedDate = new Date(scheduledAtRaw);
+      if (isNaN(parsedDate.getTime())) {
+        return NextResponse.json(
+          { message: "Invalid scheduledAt date format." },
+          { status: 400 }
+        );
+      }
+      if (parsedDate.getTime() > Date.now() + 5000) {
+        scheduledDate = parsedDate;
+        isScheduled = true;
+      }
     }
 
-    // Check if there is an active running campaign
-    const activeCampaign = await prisma.campaign.findFirst({
-      where: {
-        userId,
-        status: "sending",
-      },
-    });
+    // Pre-flight daily quota check for immediate sends
+    if (!isScheduled) {
+      const quotaCheck = await checkQuotaAvailable(userId, targetRecipients.length);
+      if (!quotaCheck.allowed) {
+        return NextResponse.json(
+          { message: quotaCheck.message },
+          { status: 400 }
+        );
+      }
 
-    if (activeCampaign) {
-      return NextResponse.json(
-        { message: "A campaign is already running. Please wait for it to complete." },
-        { status: 400 }
-      );
+      const activeCampaign = await prisma.campaign.findFirst({
+        where: { userId, status: "sending" },
+      });
+      if (activeCampaign) {
+        return NextResponse.json(
+          { message: "A campaign is already running. Pause or cancel it, or schedule this campaign for later." },
+          { status: 400 }
+        );
+      }
     }
 
     const recipientsDbPayload = JSON.stringify(targetRecipients);
+    const initialStatus = isScheduled ? "scheduled" : "sending";
+    const now = new Date();
+    const tempPdfNote =
+      pdfAttachments.length > 0
+        ? `\n[System] Attached ${pdfAttachments.length} temporary PDF(s) (will auto-delete after dispatch).`
+        : "";
+    const initialLog = isScheduled
+      ? `[System] Scheduled campaign "${subject}" for ${scheduledDate!.toISOString()} (${targetRecipients.length} recipient(s)).${tempPdfNote}`
+      : `[System] Queued persistent campaign "${subject}" for ${targetRecipients.length} recipient(s).${tempPdfNote}`;
 
-    // Create or retrieve campaign in DB
     let campaignId = id;
     if (campaignId) {
-      // Verify ownership of the draft
       const existing = await prisma.campaign.findUnique({ where: { id: campaignId } });
       if (!existing || existing.userId !== userId) {
         return NextResponse.json({ message: "Forbidden or not found" }, { status: 403 });
       }
-      
-      // Update existing campaign to sending status
+
+      await prisma.campaignJob.deleteMany({ where: { campaignId } });
+      await cleanupTempAttachments(campaignId);
+
       await prisma.campaign.update({
         where: { id: campaignId },
         data: {
-          status: "sending",
+          status: initialStatus,
           subject,
           body,
           recipients: recipientsDbPayload,
           totalCount: targetRecipients.length,
           sentCount: 0,
-          logs: `[System] Resuming draft campaign: "${subject}"...\n[System] Found ${targetRecipients.length} recipient(s).`,
+          scheduledAt: scheduledDate,
+          startedAt: isScheduled ? null : now,
+          completedAt: null,
+          logs: initialLog,
         },
       });
     } else {
@@ -124,123 +219,48 @@ export async function POST(req: NextRequest) {
           subject,
           body,
           recipients: recipientsDbPayload,
-          status: "sending",
+          status: initialStatus,
           sentCount: 0,
           totalCount: targetRecipients.length,
-          logs: `[System] Initializing personalized campaign: "${subject}"...\n[System] Found ${targetRecipients.length} recipient(s).`,
+          scheduledAt: scheduledDate,
+          startedAt: isScheduled ? null : now,
+          logs: initialLog,
           userId,
         },
       });
       campaignId = campaign.id;
     }
 
-    // Trigger background send process via Gmail API
-    sendCampaignBackground(userId, campaignId, subject, body, targetRecipients, user.googleEmail);
+    // Persist individual recipient jobs in PostgreSQL
+    await prisma.campaignJob.createMany({
+      data: targetRecipients.map((item) => ({
+        campaignId: campaignId!,
+        recipientEmail: item.email,
+        variables: JSON.stringify(item.variables || {}),
+        status: "pending",
+        runAt: scheduledDate || now,
+      })),
+    });
+
+    // Store temporary PDFs in OS temp dir (never saved to DB)
+    if (pdfAttachments.length > 0) {
+      await saveTempAttachments(campaignId, pdfAttachments);
+    }
+
+    // Wake up persistent queue worker
+    ensureQueueWorkerRunning();
 
     return NextResponse.json({
-      message: "Campaign queued and starting personalized execution in background via Gmail API.",
+      message: isScheduled
+        ? "Campaign scheduled in persistent queue."
+        : "Campaign queued in persistent background worker.",
       campaignId,
+      status: initialStatus,
+      scheduledAt: scheduledDate,
+      tempPdfCount: pdfAttachments.length,
     });
   } catch (error) {
     console.error("Queue campaign error:", error);
     return NextResponse.json({ message: "Internal server error" }, { status: 500 });
-  }
-}
-
-async function sendCampaignBackground(
-  userId: string,
-  campaignId: string,
-  subject: string,
-  body: string,
-  recipients: RecipientVariableItem[],
-  senderEmail: string
-) {
-  let sent = 0;
-  let failed = 0;
-  let logsAccumulator = "";
-
-  // Helper to append logs to DB
-  const appendLog = async (msg: string) => {
-    try {
-      const campaign = await prisma.campaign.findUnique({
-        where: { id: campaignId },
-        select: { logs: true },
-      });
-      const currentLogs = campaign?.logs || "";
-      logsAccumulator = currentLogs ? `${currentLogs}\n${msg}` : msg;
-
-      await prisma.campaign.update({
-        where: { id: campaignId },
-        data: { logs: logsAccumulator },
-      });
-    } catch (e) {
-      console.error("Failed to update logs:", e);
-    }
-  };
-
-  await appendLog(`[System] Initialized Gmail API personalized dispatch engine.`);
-  await appendLog(`[System] Authenticating connected Gmail sender identity: <${senderEmail}>... Success.`);
-
-  for (let i = 0; i < recipients.length; i++) {
-    const item = recipients[i];
-    const email = item.email;
-
-    // Check remaining quota before attempting dispatch
-    const currentQuota = await getUserQuotaInfo(userId);
-    if (currentQuota.remainingQuota <= 0) {
-      await appendLog(
-        `[Quota Reached] Daily Gmail API quota exhausted (${currentQuota.emailsSentToday}/${currentQuota.dailyQuotaLimit}). Halting remaining dispatches.`
-      );
-      break;
-    }
-
-    // Render personalized subject and body for this recipient
-    const personalizedSubject = renderTemplate(subject, item.variables);
-    const personalizedBody = renderTemplate(body, item.variables);
-
-    await appendLog(`[Sending] Personalizing & dispatching via Gmail API to ${email}...`);
-
-    try {
-      const result = await sendProviderEmail({
-        userId,
-        to: email,
-        subject: personalizedSubject,
-        body: personalizedBody,
-      });
-
-      sent++;
-      await incrementUserQuota(userId, 1);
-      await appendLog(`[Success] Delivered personalized email to ${email} via Gmail API (Message ID: ${result.id})`);
-    } catch (err) {
-      failed++;
-      console.error(`Error dispatching to ${email}:`, err);
-      await appendLog(`[Failed] Error dispatching to ${email}: ${err}`);
-    }
-
-    // Update sent count periodically
-    try {
-      await prisma.campaign.update({
-        where: { id: campaignId },
-        data: { sentCount: sent },
-      });
-    } catch (e) {
-      console.error("Failed to update sent count:", e);
-    }
-
-    // 1-second delay between emails to respect Gmail API quota
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
-
-  const finalStatus = failed === recipients.length ? "failed" : "completed";
-  await appendLog(`[System] Gmail API personalized background dispatcher finished.`);
-  await appendLog(`[Summary] Sent: ${sent}, Failed: ${failed}, Total: ${recipients.length}`);
-
-  try {
-    await prisma.campaign.update({
-      where: { id: campaignId },
-      data: { status: finalStatus },
-    });
-  } catch (e) {
-    console.error("Failed to set final status:", e);
   }
 }

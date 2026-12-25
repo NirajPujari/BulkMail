@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { verifyToken } from "@/lib/jwt";
+import { ensureQueueWorkerRunning } from "@/lib/email/queue";
+import { cleanupTempAttachments } from "@/lib/email/tempFiles";
 
 // Helper to get userId from Authorization header
 function getUserIdFromRequest(req: NextRequest): string | null {
@@ -39,6 +41,11 @@ export async function GET(req: NextRequest) {
       where: { userId },
       orderBy: { createdAt: "desc" },
     });
+
+    // Nudge queue worker if any campaign is sending or scheduled
+    if (campaigns.some((c) => c.status === "sending" || c.status === "scheduled")) {
+      ensureQueueWorkerRunning();
+    }
 
     return NextResponse.json(campaigns);
   } catch (error) {
@@ -140,6 +147,7 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ message: "Forbidden" }, { status: 403 });
     }
 
+    await cleanupTempAttachments(id);
     await prisma.campaign.delete({ where: { id } });
 
     return NextResponse.json({ message: "Campaign deleted successfully" });

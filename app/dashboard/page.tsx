@@ -38,8 +38,13 @@ export default function Dashboard() {
     null,
   );
 
+  // Temporary PDFs (not saved to DB) & optional scheduled send time
+  const [pdfFiles, setPdfFiles] = useState<File[]>([]);
+  const [scheduledAt, setScheduledAt] = useState("");
+
   // Active background campaign state
   const [activeCampaignId, setActiveCampaignId] = useState<string | null>(null);
+  const [activeCampaignStatus, setActiveCampaignStatus] = useState<string>("sending");
 
   // Simulation/Overlay states
   const [isSimulating, setIsSimulating] = useState(false);
@@ -67,7 +72,7 @@ export default function Dashboard() {
       const active = data.find((c: Campaign) => c.status === "sending");
       if (active) {
         setActiveCampaignId(active.id);
-        setIsSimulating(true);
+        setActiveCampaignStatus(active.status);
       }
     } catch (error) {
       console.error(error);
@@ -114,8 +119,13 @@ export default function Dashboard() {
           total: data.totalCount,
         });
         setSimulationLogs(logLines);
+        setActiveCampaignStatus(data.status);
 
-        if (data.status === "completed" || data.status === "failed") {
+        if (
+          data.status === "completed" ||
+          data.status === "failed" ||
+          data.status === "cancelled"
+        ) {
           clearInterval(pollInterval);
           setActiveCampaignId(null);
           toast.success(
@@ -123,6 +133,9 @@ export default function Dashboard() {
           );
           fetchCampaigns();
           refreshUser();
+        } else if (data.status === "paused") {
+          clearInterval(pollInterval);
+          fetchCampaigns();
         }
       } catch (error) {
         console.error("Status polling error:", error);
@@ -142,12 +155,54 @@ export default function Dashboard() {
     setBody("");
     setRecipientInput("");
     setRecipientItems([]);
+    setPdfFiles([]);
+    setScheduledAt("");
+  };
+
+  const handleControlCampaign = async (
+    campaignId: string,
+    action: "pause" | "resume" | "cancel",
+  ) => {
+    try {
+      const res = await fetchRequest("campaigns/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ campaignId, action }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.message || `Failed to ${action} campaign`);
+      }
+
+      toast.success(data.message || `Campaign ${action}d`);
+      if (action === "resume") {
+        setActiveCampaignId(campaignId);
+        setActiveCampaignStatus("sending");
+        setIsSimulating(true);
+      } else if (action === "pause") {
+        if (activeCampaignId === campaignId) {
+          setActiveCampaignStatus("paused");
+        }
+      } else if (action === "cancel") {
+        if (activeCampaignId === campaignId) {
+          setActiveCampaignStatus("cancelled");
+          setActiveCampaignId(null);
+        }
+      }
+      await fetchCampaigns();
+    } catch (error) {
+      console.error(error);
+      toast.error((error as Error).message || `Could not ${action} campaign.`);
+    }
   };
 
   const handleLaunchCampaign = async () => {
-    if (activeCampaignId) {
+    const isFutureSchedule =
+      !!scheduledAt && new Date(scheduledAt).getTime() > Date.now() + 5000;
+
+    if (activeCampaignId && !isFutureSchedule) {
       toast.error(
-        "A campaign is already running. Please wait for it to complete.",
+        "A campaign is already running. Pause/cancel it or schedule this campaign for later.",
       );
       return;
     }
@@ -181,27 +236,31 @@ export default function Dashboard() {
       return;
     }
 
-    // Reset overlay state
-    setSimulationProgress(0);
-    setSimulationLogs(["[System] Queuing personalized campaign..."]);
-    setSimulationStats({ sent: 0, failed: 0, total: targetRecipients.length });
-    setIsSimulating(true);
+    if (!isFutureSchedule) {
+      setSimulationProgress(0);
+      setSimulationLogs(["[System] Queuing persistent campaign..."]);
+      setSimulationStats({ sent: 0, failed: 0, total: targetRecipients.length });
+      setActiveCampaignStatus("sending");
+      setIsSimulating(true);
+    }
 
     try {
+      const formData = new FormData();
+      if (selectedCampaignId) formData.append("id", selectedCampaignId);
+      formData.append("subject", subject);
+      formData.append("body", body);
+      formData.append("recipients", recipientInput);
+      formData.append("recipientData", JSON.stringify(targetRecipients));
+      if (scheduledAt) {
+        formData.append("scheduledAt", new Date(scheduledAt).toISOString());
+      }
+      for (const file of pdfFiles) {
+        formData.append("pdfs", file);
+      }
+
       const res = await fetchRequest("campaigns/send", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          id: selectedCampaignId,
-          subject,
-          body,
-          recipients: recipientInput,
-          recipientData: targetRecipients,
-          variables,
-          senderEmail,
-        }),
+        body: formData,
       });
 
       const data = await res.json();
@@ -209,8 +268,17 @@ export default function Dashboard() {
         throw new Error(data.message || "Failed to launch campaign");
       }
 
-      toast.success("Personalized campaign queued for background dispatch!");
-      setActiveCampaignId(data.campaignId);
+      if (data.status === "scheduled") {
+        toast.success(
+          `Campaign scheduled for ${new Date(data.scheduledAt).toLocaleString()}!`,
+        );
+        await fetchCampaigns();
+      } else {
+        toast.success("Campaign queued in persistent background worker!");
+        setActiveCampaignId(data.campaignId);
+        setActiveCampaignStatus("sending");
+      }
+
       handleClearSelection();
     } catch (error) {
       console.error(error);
@@ -449,6 +517,10 @@ export default function Dashboard() {
             handleSaveCampaign={handleSaveCampaign}
             handleLaunchCampaign={handleLaunchCampaign}
             isSaving={isSaving || activeCampaignId !== null}
+            pdfFiles={pdfFiles}
+            setPdfFiles={setPdfFiles}
+            scheduledAt={scheduledAt}
+            setScheduledAt={setScheduledAt}
           />
         </div>
 
@@ -460,6 +532,7 @@ export default function Dashboard() {
             selectedCampaignId={selectedCampaignId}
             handleSelectCampaign={handleSelectCampaign}
             handleDeleteCampaign={handleDeleteCampaign}
+            handleControlCampaign={handleControlCampaign}
           />
         </div>
       </div>
@@ -471,6 +544,9 @@ export default function Dashboard() {
           simulationProgress={simulationProgress}
           simulationLogs={simulationLogs}
           simulationStats={simulationStats}
+          activeCampaignId={activeCampaignId}
+          activeCampaignStatus={activeCampaignStatus}
+          handleControlCampaign={handleControlCampaign}
         />
       )}
     </div>

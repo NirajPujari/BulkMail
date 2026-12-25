@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/db";
 import { decryptToken } from "@/lib/crypto";
-import { SendGmailEmailParams } from "./mail";
+import { EmailAttachment, SendGmailEmailParams } from "./mail";
 
 
 
@@ -74,21 +74,73 @@ export async function getGoogleAccessToken(userId: string): Promise<{ accessToke
 }
 
 /**
- * Builds RFC2822 formatted raw MIME message base64url encoded.
+ * Wraps a base64 string into 76-character lines per RFC 2045.
  */
-function buildRawMimeMessage(to: string, from: string, subject: string, body: string): string {
-  const utf8Subject = `=?utf-8?B?${Buffer.from(subject).toString("base64")}?=`;
-  const messageParts = [
-    `From: ${from}`,
-    `To: ${to}`,
-    `Subject: ${utf8Subject}`,
-    `Content-Type: text/plain; charset=utf-8`,
-    `MIME-Version: 1.0`,
-    ``,
-    body,
-  ];
+function wrapBase64(b64: string): string {
+  return b64.match(/.{1,76}/g)?.join("\r\n") || "";
+}
 
-  const mimeString = messageParts.join("\r\n");
+/**
+ * Builds RFC2822 formatted raw MIME message base64url encoded.
+ * Supports optional attachments using multipart/mixed.
+ */
+function buildRawMimeMessage(
+  to: string,
+  from: string,
+  subject: string,
+  body: string,
+  attachments?: EmailAttachment[]
+): string {
+  const utf8Subject = `=?utf-8?B?${Buffer.from(subject).toString("base64")}?=`;
+
+  let mimeString: string;
+
+  if (!attachments || attachments.length === 0) {
+    const messageParts = [
+      `From: ${from}`,
+      `To: ${to}`,
+      `Subject: ${utf8Subject}`,
+      `Content-Type: text/plain; charset=utf-8`,
+      `MIME-Version: 1.0`,
+      ``,
+      body,
+    ];
+    mimeString = messageParts.join("\r\n");
+  } else {
+    const boundary = `----=_Dootx_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const bodyBase64 = wrapBase64(Buffer.from(body, "utf-8").toString("base64"));
+
+    const parts: string[] = [
+      `From: ${from}`,
+      `To: ${to}`,
+      `Subject: ${utf8Subject}`,
+      `MIME-Version: 1.0`,
+      `Content-Type: multipart/mixed; boundary="${boundary}"`,
+      ``,
+      `--${boundary}`,
+      `Content-Type: text/plain; charset=utf-8`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      bodyBase64,
+    ];
+
+    for (const att of attachments) {
+      const safeFilename = att.filename.replace(/["\r\n]/g, "_");
+      const attBase64 = wrapBase64(att.content.toString("base64"));
+      parts.push(
+        `--${boundary}`,
+        `Content-Type: ${att.contentType}; name="${safeFilename}"`,
+        `Content-Disposition: attachment; filename="${safeFilename}"`,
+        `Content-Transfer-Encoding: base64`,
+        ``,
+        attBase64
+      );
+    }
+
+    parts.push(`--${boundary}--`, ``);
+    mimeString = parts.join("\r\n");
+  }
+
   return Buffer.from(mimeString)
     .toString("base64")
     .replace(/\+/g, "-")
@@ -100,9 +152,15 @@ function buildRawMimeMessage(to: string, from: string, subject: string, body: st
  * Dispatches an email via Google Gmail API v1.
  * Retries once after a 401 Unauthorized before failing.
  */
-export async function sendGmailEmail({ userId, to, subject, body }: SendGmailEmailParams): Promise<{ id: string }> {
+export async function sendGmailEmail({
+  userId,
+  to,
+  subject,
+  body,
+  attachments,
+}: SendGmailEmailParams): Promise<{ id: string }> {
   let { accessToken, googleEmail } = await getGoogleAccessToken(userId);
-  const rawMessage = buildRawMimeMessage(to, googleEmail, subject, body);
+  const rawMessage = buildRawMimeMessage(to, googleEmail, subject, body, attachments);
 
   let response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
     method: "POST",
@@ -120,7 +178,7 @@ export async function sendGmailEmail({ userId, to, subject, body }: SendGmailEma
     accessToken = refreshed.accessToken;
     googleEmail = refreshed.googleEmail;
 
-    const freshRawMessage = buildRawMimeMessage(to, googleEmail, subject, body);
+    const freshRawMessage = buildRawMimeMessage(to, googleEmail, subject, body, attachments);
 
     response = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
       method: "POST",

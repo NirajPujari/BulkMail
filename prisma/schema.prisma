@@ -29,18 +29,45 @@ model User {
 }
 
 model Campaign {
-  id         String   @id @default(uuid())
-  subject    String
-  body       String
-  recipients String
-  status     String   @default("draft")
-  sentCount  Int      @default(0)
-  totalCount Int      @default(0)
-  logs       String   @default("")
-  userId     String
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id          String        @id @default(uuid())
+  subject     String
+  body        String
+  recipients  String
+  status      String        @default("draft")
+  sentCount   Int           @default(0)
+  totalCount  Int           @default(0)
+  logs        String        @default("")
+  scheduledAt DateTime?
+  startedAt   DateTime?
+  completedAt DateTime?
+  userId      String
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  jobs        CampaignJob[]
 
+  @@index([status, scheduledAt])
   @@map("campaigns")
+}
+
+model CampaignJob {
+  id             String    @id @default(uuid())
+  campaignId     String
+  recipientEmail String
+  variables      String    @default("{}")
+  status         String    @default("pending")
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(3)
+  error          String?
+  messageId      String?
+  runAt          DateTime  @default(now())
+  lockedAt       DateTime?
+  lockedBy       String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  campaign       Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, status])
+  @@index([status, runAt])
+  @@map("campaign_jobs")
 }

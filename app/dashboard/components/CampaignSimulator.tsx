@@ -6,7 +6,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Loader2, Terminal as TerminalIcon } from "lucide-react";
+import { Loader2, Pause, Play, Ban, Terminal as TerminalIcon } from "lucide-react";
 import { CampaignSimulatorProps } from "@/types/campaign";
 
 export function CampaignSimulator({
@@ -14,7 +14,14 @@ export function CampaignSimulator({
   simulationProgress,
   simulationLogs,
   simulationStats,
+  activeCampaignId,
+  activeCampaignStatus,
+  handleControlCampaign,
 }: CampaignSimulatorProps) {
+  const isFinished = ["completed", "failed", "cancelled"].includes(activeCampaignStatus);
+  const isPaused = activeCampaignStatus === "paused";
+  const isSending = activeCampaignStatus === "sending";
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/80 backdrop-blur-md p-4 animate-fade-in">
       <Card className="w-full max-w-lg bg-zinc-900 border border-zinc-800 shadow-2xl relative overflow-hidden rounded-2xl">
@@ -22,13 +29,17 @@ export function CampaignSimulator({
         <div className="absolute top-0 left-0 w-full h-0.75 bg-linear-to-r from-violet-500 via-fuchsia-500 to-blue-500" />
 
         <CardHeader className="pb-3 border-b border-zinc-800">
-          <CardTitle className="text-lg font-bold flex items-center gap-2.5 text-white">
-            <Loader2 className="h-5 w-5 text-violet-500 animate-spin" />
-            Active Campaign Dispatcher
-          </CardTitle>
+          <div className="flex items-center justify-between gap-2">
+            <CardTitle className="text-lg font-bold flex items-center gap-2.5 text-white">
+              {isSending && <Loader2 className="h-5 w-5 text-violet-500 animate-spin" />}
+              Persistent Queue Dispatcher
+            </CardTitle>
+            <span className="text-[11px] font-bold uppercase px-2.5 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
+              {activeCampaignStatus || "sending"}
+            </span>
+          </div>
           <CardDescription className="text-zinc-400">
-            Transmitting SMTP message relays to recipient queue. Do not close
-            this window.
+            Running in the persistent PostgreSQL job queue. Safe to minimize or pause/resume anytime.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5 pt-6">
@@ -101,13 +112,49 @@ export function CampaignSimulator({
           </div>
 
           {/* Footer controls */}
-          <div className="flex justify-end pt-2 border-t border-zinc-800/80">
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
+            <div className="flex items-center gap-2">
+              {activeCampaignId && !isFinished && (
+                <>
+                  {isPaused ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => handleControlCampaign(activeCampaignId, "resume")}
+                      className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer rounded-lg gap-1.5"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      Resume
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => handleControlCampaign(activeCampaignId, "pause")}
+                      className="bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer rounded-lg gap-1.5"
+                    >
+                      <Pause className="h-3.5 w-3.5" />
+                      Pause
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => handleControlCampaign(activeCampaignId, "cancel")}
+                    className="border-rose-500/40 bg-rose-950/30 hover:bg-rose-900/50 text-rose-300 font-semibold cursor-pointer rounded-lg gap-1.5"
+                  >
+                    <Ban className="h-3.5 w-3.5" />
+                    Cancel
+                  </Button>
+                </>
+              )}
+            </div>
             <Button
               onClick={() => setIsSimulating(false)}
-              disabled={simulationProgress < 100}
               className="bg-zinc-800 hover:bg-zinc-700 text-white font-semibold cursor-pointer rounded-lg border-none"
             >
-              {simulationProgress < 100 ? "Sending..." : "Dismiss Console"}
+              {isFinished ? "Dismiss Console" : "Minimize"}
             </Button>
           </div>
         </CardContent>
